@@ -160,6 +160,43 @@ export default async function handler(req,res){
   const ok=(body,cacheable=true)=>{res.setHeader("Cache-Control",cacheable?"private, max-age=300":"private, no-store, max-age=0");res.setHeader("Vary","x-app-token");return res.status(200).json(body)};
   const fail=(status,message)=>{noStore(res);return res.status(status).json({error:message})};
   try{
+    if(String(req.query.mode||"")==="neighborhood"){
+      const code=String(req.query.region||""),dong=String(req.query.dong||"").trim(),kind=String(req.query.kind||"all");
+      if(!REGIONS[code])return fail(400,"조회할 시·군·구를 선택하세요.");
+      if(!["all","sale","jeonse","monthly"].includes(kind))return fail(400,"거래유형을 확인하세요.");
+      const period=req.query.months===undefined?3:Number(req.query.months);
+      if(![1,3,6,12].includes(period))return fail(400,"조회기간은 1·3·6·12개월 중에서 선택하세요.");
+      if(dong.length>60)return fail(400,"읍·면·동 이름을 확인하세요.");
+      const bound=(name,fallback)=>req.query[name]===undefined||req.query[name]===""?fallback:Number(req.query[name]);
+      const amin=bound("areaMin",0),amax=bound("areaMax",1000),pmin=bound("priceMin",0),pmax=bound("priceMax",100000),mmax=bound("monthlyMax",1000000);
+      const pageNo=req.query.page===undefined?1:Number(req.query.page),pageSize=30;
+      if(![amin,amax,pmin,pmax,mmax].every(x=>Number.isFinite(x)&&x>=0)||amin>amax||pmin>pmax||!Number.isSafeInteger(pageNo)||pageNo<1||pageNo>10000)return fail(400,"가격·면적 범위와 페이지를 확인하세요. 금액은 0 이상이어야 합니다.");
+      const types=kind==="sale"?["trade"]:kind==="all"?["trade","rent"]:["rent"];
+      const tasks=[];
+      for(const type of types)for(const ym of monthsBack(period))tasks.push(()=>cachedMonth(type,key,code,ym).then(xs=>({type,ym,xs})));
+      const rs=await pool(tasks,6),errors=rs.filter(r=>r.e);
+      if(errors.length===rs.length)return fail(502,"해당 지역 실거래 조회에 실패했습니다. 잠시 후 다시 시도하세요.");
+      const dongs=new Set(),transactions=[];
+      const sameDong=x=>!dong||cp(x.dong)===cp(dong)||(/[읍면]$/.test(dong)&&cp(x.dong).startsWith(cp(dong)));
+      for(const result of rs){
+        if(!result.v)continue;
+        const {type,xs}=result.v;
+        for(const x of xs){
+          if(!x.name||!(x.area>0)||!x.date)continue;
+          if(x.dong)dongs.add(x.dong);
+          const rowKind=type==="trade"?"sale":x.monthly>0?"monthly":"jeonse";
+          const amount=type==="trade"?x.price:x.deposit;
+          if(kind!=="all"&&rowKind!==kind)continue;
+          if(!Number.isFinite(amount)||amount<0||(rowKind!=="monthly"&&amount===0))continue;
+          if(!sameDong(x)||x.area<amin||x.area>amax||amount/10000<pmin||amount/10000>pmax||(rowKind==="monthly"&&x.monthly>mmax))continue;
+          transactions.push({...x,kind:rowKind,region:code,regionName:REGIONS[code]});
+        }
+      }
+      transactions.sort((a,b)=>b.date.localeCompare(a.date)||a.name.localeCompare(b.name,"ko")||a.area-b.area||a.floor-b.floor);
+      const counts={sale:0,jeonse:0,monthly:0};transactions.forEach(x=>counts[x.kind]++);
+      const total=transactions.length,start=(pageNo-1)*pageSize;
+      return ok({mode:"neighborhood",regionCode:code,regionName:REGIONS[code],dong,months:period,kind,counts,total,page:pageNo,pageSize,hasMore:start+pageSize<total,dongs:[...dongs].sort((a,b)=>a.localeCompare(b,"ko")),transactions:transactions.slice(start,start+pageSize),partialErrors:errors.length,requestedMonths:period,notice:errors.length?"일부 월의 거래정보를 불러오지 못했습니다. 건수와 목록이 전체 내역보다 적을 수 있습니다.":""},errors.length===0);
+    }
     if(String(req.query.mode||"")==="jeonseRecommend"){
       const cash=Math.max(+req.query.cash||0,0);
       const deposit=Math.max(+req.query.deposit||0,0);
